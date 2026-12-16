@@ -57,15 +57,23 @@ def new_client_order_id(prefix: str = "lk") -> str:
     return raw[:_CLIENT_ID_MAX]
 
 
+def _exc_type_names(exc: BaseException) -> set[str]:
+    return {cls.__name__ for cls in type(exc).mro()}
+
+
 def classify_create_exception(exc: BaseException) -> Literal["rejected", "unknown"]:
-    """Rejeição explícita vs ambígua (timeout/rede/resposta incompleta)."""
-    name = type(exc).__name__
-    if name in _REJECT_NAMES:
-        return "rejected"
-    if name in _UNKNOWN_NAMES or isinstance(
+    """Rejeição explícita vs ambígua (timeout/rede/resposta incompleta).
+
+    Decide pelo nome de qualquer classe na hierarquia (MRO), não só a classe
+    final. Termos genéricos de mensagem não bastam: o padrão é unknown.
+    """
+    names = _exc_type_names(exc)
+    if names & _UNKNOWN_NAMES or isinstance(
         exc, (TimeoutError, ConnectionError, OSError)
     ):
         return "unknown"
+    if names & _REJECT_NAMES:
+        return "rejected"
     msg = str(exc).lower()
     for needle in (
         "insufficient",
@@ -74,9 +82,6 @@ def classify_create_exception(exc: BaseException) -> Literal["rejected", "unknow
         "lot size",
         "filter failure",
         "account has insufficient",
-        "balance",
-        "permission",
-        "symbol",
         "-2010",
         "-1013",
         "-1121",

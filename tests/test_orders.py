@@ -26,6 +26,25 @@ def test_classify_timeout_vs_funds():
     assert classify_create_exception(ValueError("min notional")) == "rejected"
 
 
+def test_classify_uses_mro_subclass_names():
+    class VenueTimeout(RequestTimeout):
+        pass
+
+    class VenueFunds(InsufficientFunds):
+        pass
+
+    class Wrapper(Exception):
+        pass
+
+    assert classify_create_exception(VenueTimeout("late")) == "unknown"
+    assert classify_create_exception(VenueFunds("no cash")) == "rejected"
+    # termos genéricos não classificam mais como rejected
+    assert classify_create_exception(Wrapper("invalid symbol")) == "unknown"
+    assert classify_create_exception(Wrapper("check balance later")) == "unknown"
+    assert classify_create_exception(Wrapper("permission unclear")) == "unknown"
+    assert classify_create_exception(Wrapper("something odd")) == "unknown"
+
+
 def test_order_dict_filled():
     r = order_to_result(
         {
