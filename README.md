@@ -4,9 +4,34 @@ Extrato público da engenharia de **execução e conciliação**. Sem estratégi
 
 Public extract of **execution and reconciliation** engineering. No strategy, no account data, no secrets.
 
+Eu extraí este kit do executor de um SaaS de trading que mantenho. Tirei só a ordem idempotente, o journal e a conciliação. Não publiquei regra de seleção, dados de conta nem o journal real.
+
 ---
 
 ## Português
+
+### Uso em 15 linhas
+
+```python
+from ledger_kit.journal import Journal, JournalRow, write_intent
+from ledger_kit.orders import MarketOrderClient
+from ledger_kit.reconcile import reconcile_books
+from tests.fake_venue import FakeVenue
+
+venue = FakeVenue(tickers={"AAA/USDT": 10.0})
+client, journal = MarketOrderClient(venue), Journal("demo_journal.csv")
+write_intent(journal, strategy_id="slot-a", symbol="AAA/USDT", side="buy",
+             amount=1.0, price=10.0, client_order_id="lk-demo", trade_id="t-demo")
+result = client.create_market_order("AAA/USDT", "buy", 1.0, client_order_id="lk-demo")
+if result.status == "filled":
+    journal.write(JournalRow(Journal.now(), "slot-a", "entry", "AAA/USDT", "buy",
+                             result.filled_amount, result.filled_price or 10.0,
+                             None, None, result.order_id, "fill", "t-demo"))
+print(reconcile_books(journal=journal.read_rows(),
+                      opens={"slot-a": [{"symbol": "AAA/USDT", "amount": 1.0, "side": "buy"}]}))
+```
+
+`unknown` grava `order_unknown` e consulta de novo pelo mesmo `client_order_id`. Não reenvia a ordem.
 
 ### Problema que cada peça resolve
 
@@ -26,10 +51,17 @@ cd ledger-kit
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-PYTHONPATH=. pytest -q
+pytest -q
 ```
 
-Os testes usam uma venue inventada, journal temporário e lock de arquivo. Sem rede, sem exchange, sem `.env` real.
+Os testes usam uma venue inventada, journal temporário e lock de arquivo. Sem rede, sem exchange, sem `.env` real. O `pyproject.toml` já coloca a raiz no `pythonpath` do pytest.
+
+### Limitações
+
+- A trava de arquivo usa `fcntl` (Linux/macOS). Não há caminho Windows.
+- Quantidades e preços são `float`, não `Decimal`.
+- O journal CSV assume um escritor por arquivo.
+- Não há conexão real a corretora neste extrato.
 
 ### O que este kit NÃO faz
 
@@ -42,6 +74,31 @@ Os testes usam uma venue inventada, journal temporário e lock de arquivo. Sem r
 ---
 
 ## English
+
+I extracted this kit from the executor of a trading SaaS I maintain. I kept only the idempotent order, the journal, and reconciliation. I did not publish coin selection, account data, or the real journal.
+
+### 15-line usage
+
+```python
+from ledger_kit.journal import Journal, JournalRow, write_intent
+from ledger_kit.orders import MarketOrderClient
+from ledger_kit.reconcile import reconcile_books
+from tests.fake_venue import FakeVenue
+
+venue = FakeVenue(tickers={"AAA/USDT": 10.0})
+client, journal = MarketOrderClient(venue), Journal("demo_journal.csv")
+write_intent(journal, strategy_id="slot-a", symbol="AAA/USDT", side="buy",
+             amount=1.0, price=10.0, client_order_id="lk-demo", trade_id="t-demo")
+result = client.create_market_order("AAA/USDT", "buy", 1.0, client_order_id="lk-demo")
+if result.status == "filled":
+    journal.write(JournalRow(Journal.now(), "slot-a", "entry", "AAA/USDT", "buy",
+                             result.filled_amount, result.filled_price or 10.0,
+                             None, None, result.order_id, "fill", "t-demo"))
+print(reconcile_books(journal=journal.read_rows(),
+                      opens={"slot-a": [{"symbol": "AAA/USDT", "amount": 1.0, "side": "buy"}]}))
+```
+
+On `unknown`, write `order_unknown` and look up the same `client_order_id` again. Do not resend the order.
 
 ### Problem each piece solves
 
@@ -61,10 +118,17 @@ cd ledger-kit
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-PYTHONPATH=. pytest -q
+pytest -q
 ```
 
-Tests use an invented venue, a temporary journal, and a file lock. No network, no exchange, no real `.env`.
+Tests use an invented venue, a temporary journal, and a file lock. No network, no exchange, no real `.env`. `pyproject.toml` already puts the repo root on pytest's `pythonpath`.
+
+### Limitations
+
+- The file lock uses `fcntl` (Linux/macOS). There is no Windows path.
+- Quantities and prices are `float`, not `Decimal`.
+- The CSV journal assumes a single writer per file.
+- This extract has no live broker connection.
 
 ### What this kit does NOT do
 
