@@ -2,12 +2,16 @@
 
 `intent` grava a tentativa ANTES do envio (client_order_id).
 `order_unknown` grava resultado ambíguo: a ordem pode ter sido aceita.
+
+Um escritor por arquivo: este CSV não coordena processos concorrentes.
+Use a trava de instância se mais de um processo puder gravar.
 """
 
 from __future__ import annotations
 
 import csv
 import logging
+import os
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -78,21 +82,26 @@ class CsvJournalSink:
             w = csv.DictWriter(f, fieldnames=self.FIELDS)
             w.writeheader()
 
-    def write(self, row: JournalRow) -> None:
+    def write(self, row: JournalRow, *, durable: bool = False) -> None:
         with self.path.open("a", newline="") as f:
             w = csv.DictWriter(f, fieldnames=self.FIELDS)
             w.writerow(asdict(row))
+            f.flush()
+            if durable:
+                os.fsync(f.fileno())
 
 
 class Journal:
+    """CSV append-only. Um escritor por arquivo."""
+
     FIELDS = list(JournalRow.__dataclass_fields__)
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self._csv = CsvJournalSink(self.path)
 
-    def write(self, row: JournalRow) -> None:
-        self._csv.write(row)
+    def write(self, row: JournalRow, *, durable: bool = False) -> None:
+        self._csv.write(row, durable=durable)
 
     def read_rows(self) -> list[dict[str, str]]:
         if not self.path.exists():
@@ -137,7 +146,7 @@ def write_intent(
         note=note or f"coid={client_order_id}",
         trade_id=trade_id,
     )
-    journal.write(row)
+    journal.write(row, durable=True)
     return row
 
 
@@ -169,5 +178,5 @@ def write_order_unknown(
         note=error or "unknown",
         trade_id=trade_id,
     )
-    journal.write(row)
+    journal.write(row, durable=True)
     return row

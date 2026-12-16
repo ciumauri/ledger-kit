@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from ledger_kit.journal import (
     Journal,
     JournalRow,
@@ -95,3 +97,57 @@ def test_trade_id_column_migrates(tmp_path):
         )
     )
     assert "t-bbbb0002" in path.read_text()
+
+
+def test_intent_and_unknown_fsync(tmp_path, monkeypatch):
+    calls: list[int] = []
+    real_fsync = os.fsync
+
+    def spy(fd: int) -> None:
+        calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy)
+    path = tmp_path / "journal.csv"
+    j = Journal(path)
+    write_intent(
+        j,
+        strategy_id="slot-a",
+        symbol="AAA/USDT",
+        side="buy",
+        amount=1.0,
+        price=10.0,
+        client_order_id="lk-sync-1",
+        trade_id="t-cccc0003",
+    )
+    write_order_unknown(
+        j,
+        strategy_id="slot-a",
+        symbol="AAA/USDT",
+        side="buy",
+        amount=1.0,
+        price=10.0,
+        client_order_id="lk-sync-1",
+        trade_id="t-cccc0003",
+        error="timeout",
+    )
+    assert len(calls) == 2
+    # entry comum não exige fsync neste kit
+    before = len(calls)
+    j.write(
+        JournalRow(
+            ts=Journal.now(),
+            strategy_id="slot-a",
+            event="entry",
+            symbol="AAA/USDT",
+            side="buy",
+            amount=1.0,
+            price=10.0,
+            sl=None,
+            tp=None,
+            order_id="ex-1",
+            note="fill",
+            trade_id="t-cccc0003",
+        )
+    )
+    assert len(calls) == before
