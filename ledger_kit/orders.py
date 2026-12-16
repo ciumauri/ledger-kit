@@ -1,7 +1,13 @@
 """Ordem com identificador estável e resolução de resultado ambíguo.
 
 Em timeout/rede o create NÃO é reenviado. A exchange é consultada pelo
-client_order_id até filled/rejected, ou permanece unknown.
+client_order_id até filled/rejected/partial, ou permanece unknown.
+
+Quatro estados:
+- filled: ordem fechada e filled_amount cobre o pedido (tolerância de passo)
+- rejected: recusa explícita (canceled/rejected/expired com filled=0)
+- unknown: timeout, rede, ordem ainda aberta, ou not_found ainda em consulta
+- partial: cancelada/expirada (ou fechada sem cobrir) com filled_amount > 0
 """
 
 from __future__ import annotations
@@ -80,13 +86,35 @@ def classify_create_exception(exc: BaseException) -> Literal["rejected", "unknow
     return "unknown"
 
 
-def order_to_result(order: dict, *, client_order_id: str) -> OrderResult:
+def _covers_request(filled_amt: float, requested: float, step_size: float | None) -> bool:
+    if requested <= 0:
+        return filled_amt > 0
+    tol = max(0.0, float(step_size or 0.0))
+    return filled_amt + 1e-15 >= requested - tol
+
+
+def order_to_result(
+    order: dict,
+    *,
+    client_order_id: str,
+    requested_amount: float | None = None,
+    step_size: float | None = None,
+) -> OrderResult:
+    """Classifica o dicionário da venue em filled / rejected / unknown / partial."""
     status_raw = str(order.get("status") or "").lower()
     filled_amt = float(order.get("filled") or 0.0)
+    req = (
+        float(requested_amount)
+        if requested_amount is not None
+        else float(order.get("amount") or 0.0)
+    )
     avg = order.get("average") or order.get("price")
     oid = order.get("id")
     coid = str(order.get("clientOrderId") or client_order_id)
-    if status_raw in ("closed", "filled") or filled_amt > 0:
+    closed = status_raw in ("closed", "filled")
+    terminal_cancel = status_raw in ("canceled", "cancelled", "rejected", "expired")
+
+    if closed and _covers_request(filled_amt, req, step_size):
         return OrderResult(
             ok=True,
             order_id=str(oid) if oid is not None else None,
@@ -94,8 +122,22 @@ def order_to_result(order: dict, *, client_order_id: str) -> OrderResult:
             raw=order,
             client_order_id=coid,
             status="filled",
+            filled_amount=filled_amt,
+            requested_amount=req,
         )
-    if status_raw in ("canceled", "cancelled", "rejected", "expired"):
+    if terminal_cancel and filled_amt > 0:
+        return OrderResult(
+            ok=False,
+            order_id=str(oid) if oid is not None else None,
+            filled_price=float(avg) if avg else None,
+            raw=order,
+            error=f"order_{status_raw}_partial",
+            client_order_id=coid,
+            status="partial",
+            filled_amount=filled_amt,
+            requested_amount=req,
+        )
+    if terminal_cancel:
         return OrderResult(
             ok=False,
             order_id=str(oid) if oid is not None else None,
@@ -104,7 +146,23 @@ def order_to_result(order: dict, *, client_order_id: str) -> OrderResult:
             error=f"order_{status_raw}",
             client_order_id=coid,
             status="rejected",
+            filled_amount=0.0,
+            requested_amount=req,
         )
+    if closed and filled_amt > 0:
+        # Fechada sem cobrir o pedido: quantidade real, estado partial.
+        return OrderResult(
+            ok=False,
+            order_id=str(oid) if oid is not None else None,
+            filled_price=float(avg) if avg else None,
+            raw=order,
+            error="closed_underfilled",
+            client_order_id=coid,
+            status="partial",
+            filled_amount=filled_amt,
+            requested_amount=req,
+        )
+    # aberta / new / parcialmente executada ainda em curso
     return OrderResult(
         ok=False,
         order_id=str(oid) if oid is not None else None,
@@ -113,6 +171,8 @@ def order_to_result(order: dict, *, client_order_id: str) -> OrderResult:
         error="order_pending",
         client_order_id=coid,
         status="unknown",
+        filled_amount=filled_amt,
+        requested_amount=req,
     )
 
 
@@ -122,6 +182,7 @@ def rejected(
     client_order_id: str | None = None,
     order_id: str | None = None,
     raw: dict | None = None,
+    requested_amount: float = 0.0,
 ) -> OrderResult:
     return OrderResult(
         ok=False,
@@ -131,6 +192,7 @@ def rejected(
         error=error,
         client_order_id=client_order_id,
         status="rejected",
+        requested_amount=requested_amount,
     )
 
 
@@ -141,6 +203,8 @@ def unknown(
     order_id: str | None = None,
     raw: dict | None = None,
     not_found: bool = False,
+    filled_amount: float = 0.0,
+    requested_amount: float = 0.0,
 ) -> OrderResult:
     return OrderResult(
         ok=False,
@@ -151,6 +215,8 @@ def unknown(
         client_order_id=client_order_id,
         status="unknown",
         not_found=not_found,
+        filled_amount=filled_amount,
+        requested_amount=requested_amount,
     )
 
 
@@ -180,11 +246,12 @@ class MarketOrderClient:
         *,
         client_order_id: str | None = None,
         last_price: float | None = None,
+        step_size: float | None = None,
         _sleep: Callable[[float], None] | None = None,
     ) -> OrderResult:
         coid = (client_order_id or "").strip() or new_client_order_id()
         if amount <= 0:
-            return rejected("amount<=0", client_order_id=coid)
+            return rejected("amount<=0", client_order_id=coid, requested_amount=amount)
 
         params: dict[str, Any] = {"clientOrderId": coid}
 
@@ -197,6 +264,8 @@ class MarketOrderClient:
                 raw={"dry": True, "params": params},
                 client_order_id=coid,
                 status="filled",
+                filled_amount=amount,
+                requested_amount=amount,
             )
 
         try:
@@ -205,19 +274,34 @@ class MarketOrderClient:
             )
             if not isinstance(order, dict) or not order.get("id"):
                 return self.resolve_ambiguous(
-                    symbol, coid, error="empty_create_response", _sleep=_sleep
+                    symbol,
+                    coid,
+                    error="empty_create_response",
+                    requested_amount=amount,
+                    step_size=step_size,
+                    _sleep=_sleep,
                 )
-            result = order_to_result(order, client_order_id=coid)
+            result = order_to_result(
+                order,
+                client_order_id=coid,
+                requested_amount=amount,
+                step_size=step_size,
+            )
             if result.status == "unknown":
                 return self.resolve_ambiguous(
-                    symbol, coid, error=result.error or "order_pending", _sleep=_sleep
+                    symbol,
+                    coid,
+                    error=result.error or "order_pending",
+                    requested_amount=amount,
+                    step_size=step_size,
+                    _sleep=_sleep,
                 )
             return result
         except Exception as exc:  # noqa: BLE001
             kind = classify_create_exception(exc)
             if kind == "rejected":
                 log.warning("create_order rejected (%s %s): %s", side, symbol, exc)
-                return rejected(str(exc), client_order_id=coid)
+                return rejected(str(exc), client_order_id=coid, requested_amount=amount)
             log.warning(
                 "create_order ambiguous (%s %s coid=%s): %s — consultando exchange",
                 side,
@@ -225,10 +309,22 @@ class MarketOrderClient:
                 coid,
                 exc,
             )
-            return self.resolve_ambiguous(symbol, coid, error=str(exc), _sleep=_sleep)
+            return self.resolve_ambiguous(
+                symbol,
+                coid,
+                error=str(exc),
+                requested_amount=amount,
+                step_size=step_size,
+                _sleep=_sleep,
+            )
 
     def fetch_order_by_client_id(
-        self, symbol: str, client_order_id: str
+        self,
+        symbol: str,
+        client_order_id: str,
+        *,
+        requested_amount: float | None = None,
+        step_size: float | None = None,
     ) -> OrderResult:
         """Consulta uma ordem pelo clientOrderId (sem reenviar)."""
         coid = (client_order_id or "").strip()
@@ -242,7 +338,12 @@ class MarketOrderClient:
             )
             if not isinstance(order, dict):
                 return unknown("empty_fetch_response", client_order_id=coid)
-            return order_to_result(order, client_order_id=coid)
+            return order_to_result(
+                order,
+                client_order_id=coid,
+                requested_amount=requested_amount,
+                step_size=step_size,
+            )
         except Exception as exc:  # noqa: BLE001
             name = type(exc).__name__
             msg = str(exc).lower()
@@ -268,6 +369,8 @@ class MarketOrderClient:
         client_order_id: str,
         *,
         error: str,
+        requested_amount: float | None = None,
+        step_size: float | None = None,
         _sleep: Callable[[float], None] | None = None,
     ) -> OrderResult:
         """Até 3 consultas com espera crescente; NÃO reenvia a ordem.
@@ -282,8 +385,13 @@ class MarketOrderClient:
         for i, wait in enumerate(_RESOLVE_WAITS):
             if i > 0 or wait > 0:
                 sleep_fn(wait)
-            last = self.fetch_order_by_client_id(symbol, client_order_id)
-            if last.status in ("filled", "rejected"):
+            last = self.fetch_order_by_client_id(
+                symbol,
+                client_order_id,
+                requested_amount=requested_amount,
+                step_size=step_size,
+            )
+            if last.status in ("filled", "rejected", "partial"):
                 return last
             if _is_not_found(last):
                 saw_not_found = True
@@ -303,6 +411,6 @@ class MarketOrderClient:
 
 
 def result_status(result: OrderResult) -> OrderStatus:
-    return result.status if result.status in ("filled", "rejected", "unknown") else (
-        "filled" if result.ok else "rejected"
-    )
+    if result.status in ("filled", "rejected", "unknown", "partial"):
+        return result.status
+    return "filled" if result.ok else "rejected"

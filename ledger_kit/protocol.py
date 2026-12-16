@@ -1,4 +1,4 @@
-"""Contrato mínimo de ordem — estados filled / rejected / unknown."""
+"""Contrato mínimo de ordem — estados filled / rejected / unknown / partial."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
 Side = Literal["buy", "sell"]
-OrderStatus = Literal["filled", "rejected", "unknown"]
+OrderStatus = Literal["filled", "rejected", "unknown", "partial"]
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,8 @@ class OrderResult:
     client_order_id: str | None = None
     status: OrderStatus = "rejected"
     not_found: bool = False
+    filled_amount: float = 0.0
+    requested_amount: float = 0.0
 
 
 @runtime_checkable

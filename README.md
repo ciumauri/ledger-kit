@@ -12,7 +12,7 @@ Public extract of **execution and reconciliation** engineering. No strategy, no 
 
 | Peça | Problema |
 | --- | --- |
-| Ordem com `client_order_id` | Sem ID estável, um timeout vira segunda ordem (compra/venda duplicada). Os três estados (`filled`, `rejected`, `unknown`) separam recusa explícita de resultado ambíguo. Em `unknown`, consulta-se a exchange pelo mesmo ID — **não se reenvia**. |
+| Ordem com `client_order_id` | Sem ID estável, um timeout vira segunda ordem (compra/venda duplicada). Os quatro estados (`filled`, `rejected`, `unknown`, `partial`) separam recusa explícita, resultado ambíguo e execução incompleta. Em `unknown`, consulta-se a exchange pelo mesmo ID — **não se reenvia**. `not_found` logo após timeout permanece `unknown` até esgotar as consultas. |
 | Journal `intent` / `order_unknown` | Se o processo cai depois do envio e antes do fill, o livro sozinho mente. `intent` registra a tentativa *antes* da chamada. `order_unknown` registra ambiguidade para bloquear o símbolo até a consulta. Esses eventos **não** alteram o livro. |
 | `reconcile_books` | O journal de fills e as posições abertas divergem (perna fantasma, fill sem livro, `unknown` aplicado cedo demais). Função pura: só compara snapshots. |
 | `reconcile_account` | O livro local e o saldo da conta divergem (saldo a mais, quantidade a menos, órfão na exchange). Função pura sobre saldos e preços já lidos. |
@@ -47,7 +47,7 @@ Os testes usam uma venue inventada, journal temporário e lock de arquivo. Sem r
 
 | Piece | Problem |
 | --- | --- |
-| Order with `client_order_id` | Without a stable ID, a timeout becomes a second order (duplicate fill). The three states (`filled`, `rejected`, `unknown`) separate an explicit reject from an ambiguous result. On `unknown`, the venue is queried by the same ID — **the order is not resent**. |
+| Order with `client_order_id` | Without a stable ID, a timeout becomes a second order (duplicate fill). The four states (`filled`, `rejected`, `unknown`, `partial`) separate an explicit reject, an ambiguous result, and an incomplete fill. On `unknown`, the venue is queried by the same ID — **the order is not resent**. A `not_found` right after timeout stays `unknown` until lookups are exhausted. |
 | Journal `intent` / `order_unknown` | If the process dies after submit and before the fill, the book alone lies. `intent` records the attempt *before* the call. `order_unknown` records ambiguity so the symbol stays blocked until lookup. These events **do not** change the book. |
 | `reconcile_books` | Fill journal and open positions drift (ghost leg, fill without book, `unknown` applied too early). Pure function: snapshot comparison only. |
 | `reconcile_account` | Local book and account balances drift (extra inventory, short quantity, orphan on the venue). Pure function over already-fetched balances and prices. |

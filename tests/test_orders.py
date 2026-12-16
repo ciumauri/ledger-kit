@@ -1,4 +1,4 @@
-"""client_order_id estável + filled / rejected / unknown."""
+"""client_order_id estável + filled / rejected / unknown / partial."""
 
 from __future__ import annotations
 
@@ -28,12 +28,72 @@ def test_classify_timeout_vs_funds():
 
 def test_order_dict_filled():
     r = order_to_result(
-        {"id": "ex-1", "status": "closed", "average": 100.0, "filled": 0.01},
+        {
+            "id": "ex-1",
+            "status": "closed",
+            "average": 100.0,
+            "filled": 0.01,
+            "amount": 0.01,
+        },
         client_order_id="lk-abc",
+        requested_amount=0.01,
     )
     assert r.ok and r.status == "filled"
     assert r.client_order_id == "lk-abc"
     assert r.filled_price == 100.0
+    assert r.filled_amount == 0.01
+    assert r.requested_amount == 0.01
+
+
+def test_closed_covers_request_within_step():
+    r = order_to_result(
+        {"id": "ex-2", "status": "closed", "average": 10.0, "filled": 0.999, "amount": 1.0},
+        client_order_id="lk-step",
+        requested_amount=1.0,
+        step_size=0.001,
+    )
+    assert r.status == "filled"
+    assert r.filled_amount == 0.999
+
+
+def test_open_with_partial_fill_is_unknown():
+    r = order_to_result(
+        {"id": "ex-3", "status": "open", "average": 10.0, "filled": 0.4, "amount": 1.0},
+        client_order_id="lk-open",
+        requested_amount=1.0,
+    )
+    assert r.status == "unknown"
+    assert r.ok is False
+    assert r.filled_amount == 0.4
+    assert r.requested_amount == 1.0
+
+
+def test_canceled_with_fill_is_partial():
+    r = order_to_result(
+        {
+            "id": "ex-4",
+            "status": "canceled",
+            "average": 10.0,
+            "filled": 0.4,
+            "amount": 1.0,
+        },
+        client_order_id="lk-part",
+        requested_amount=1.0,
+    )
+    assert r.status == "partial"
+    assert r.ok is False
+    assert r.filled_amount == 0.4
+    assert r.requested_amount == 1.0
+
+
+def test_expired_zero_fill_is_rejected():
+    r = order_to_result(
+        {"id": "ex-5", "status": "expired", "filled": 0.0, "amount": 1.0},
+        client_order_id="lk-exp",
+        requested_amount=1.0,
+    )
+    assert r.status == "rejected"
+    assert r.filled_amount == 0.0
 
 
 def test_rejected_does_not_lookup():
