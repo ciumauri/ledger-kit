@@ -1,0 +1,93 @@
+"""client_order_id estável + filled / rejected / unknown."""
+
+from __future__ import annotations
+
+from ledger_kit.orders import (
+    MarketOrderClient,
+    classify_create_exception,
+    new_client_order_id,
+    order_to_result,
+)
+from tests.fake_venue import FakeVenue, InsufficientFunds, RequestTimeout
+
+
+def test_client_order_id_length_and_unique():
+    a = new_client_order_id()
+    b = new_client_order_id()
+    assert a != b
+    assert len(a) <= 36
+    assert a.startswith("lk-")
+
+
+def test_classify_timeout_vs_funds():
+    assert classify_create_exception(RequestTimeout("t")) == "unknown"
+    assert classify_create_exception(TimeoutError("t")) == "unknown"
+    assert classify_create_exception(InsufficientFunds("no bal")) == "rejected"
+    assert classify_create_exception(ValueError("min notional")) == "rejected"
+
+
+def test_order_dict_filled():
+    r = order_to_result(
+        {"id": "ex-1", "status": "closed", "average": 100.0, "filled": 0.01},
+        client_order_id="lk-abc",
+    )
+    assert r.ok and r.status == "filled"
+    assert r.client_order_id == "lk-abc"
+    assert r.filled_price == 100.0
+
+
+def test_rejected_does_not_lookup():
+    venue = FakeVenue(tickers={"AAA/USDT": 10.0})
+    venue.fail_next_order = True
+    client = MarketOrderClient(venue)
+    r = client.create_market_order(
+        "AAA/USDT", "buy", 1.0, client_order_id="lk-rej", _sleep=lambda _s: None
+    )
+    assert r.status == "rejected"
+    assert venue.fills == []
+    assert venue.fetch_calls == []
+    assert venue.create_calls == 1
+
+
+def test_timeout_accepted_lookup_no_duplicate_fill():
+    venue = FakeVenue(tickers={"AAA/USDT": 100.0})
+    venue.timeout_mode = "accepted"
+    client = MarketOrderClient(venue)
+    r1 = client.create_market_order(
+        "AAA/USDT", "buy", 0.1, client_order_id="lk-acc1", _sleep=lambda _s: None
+    )
+    assert r1.status == "filled"
+    assert len(venue.fills) == 1
+    assert venue.create_calls == 1
+    r2 = client.fetch_order_by_client_id("AAA/USDT", "lk-acc1")
+    assert r2.status == "filled"
+    assert r2.order_id == venue.fills[0].order_id
+    assert len(venue.fills) == 1
+    assert venue.create_calls == 1
+
+
+def test_timeout_missing_is_rejected_on_fetch():
+    venue = FakeVenue(tickers={"BBB/USDT": 50.0})
+    venue.timeout_mode = "missing"
+    client = MarketOrderClient(venue)
+    r1 = client.create_market_order(
+        "BBB/USDT", "buy", 1.0, client_order_id="lk-miss", _sleep=lambda _s: None
+    )
+    assert r1.status == "rejected"
+    assert r1.error == "order_not_found"
+    assert venue.fills == []
+    assert venue.create_calls == 1
+
+
+def test_persist_stays_unknown_without_resend():
+    venue = FakeVenue(tickers={"CCC/USDT": 20.0})
+    venue.timeout_mode = "persist"
+    client = MarketOrderClient(venue)
+    r1 = client.create_market_order(
+        "CCC/USDT", "buy", 2.0, client_order_id="lk-p", _sleep=lambda _s: None
+    )
+    assert r1.status == "unknown"
+    r2 = client.fetch_order_by_client_id("CCC/USDT", "lk-p")
+    assert r2.status == "unknown"
+    assert venue.create_calls == 1
+    assert venue.fills == []

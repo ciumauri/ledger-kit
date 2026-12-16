@@ -1,0 +1,275 @@
+"""Ordem com identificador estável e resolução de resultado ambíguo.
+
+Em timeout/rede o create NÃO é reenviado. A exchange é consultada pelo
+client_order_id até filled/rejected, ou permanece unknown.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from typing import Any, Callable, Literal
+
+from ledger_kit.protocol import OrderResult, OrderStatus, Side
+
+log = logging.getLogger(__name__)
+
+_CLIENT_ID_MAX = 36
+_RESOLVE_WAITS = (0.5, 1.0, 2.0)
+
+_REJECT_NAMES = frozenset(
+    {
+        "InsufficientFunds",
+        "InvalidOrder",
+        "OrderNotFound",
+        "PermissionDenied",
+        "AuthenticationError",
+        "BadSymbol",
+        "BadRequest",
+        "AccountNotEnabled",
+        "InvalidNonce",
+    }
+)
+_UNKNOWN_NAMES = frozenset(
+    {
+        "RequestTimeout",
+        "NetworkError",
+        "ExchangeNotAvailable",
+        "RateLimitExceeded",
+        "TimeoutError",
+        "ConnectionError",
+        "OSError",
+    }
+)
+
+
+def new_client_order_id(prefix: str = "lk") -> str:
+    """ID estável enviado à exchange. O mesmo ID nunca é reenviado após unknown."""
+    body = uuid.uuid4().hex
+    raw = f"{prefix}-{body}"
+    return raw[:_CLIENT_ID_MAX]
+
+
+def classify_create_exception(exc: BaseException) -> Literal["rejected", "unknown"]:
+    """Rejeição explícita vs ambígua (timeout/rede/resposta incompleta)."""
+    name = type(exc).__name__
+    if name in _REJECT_NAMES:
+        return "rejected"
+    if name in _UNKNOWN_NAMES or isinstance(
+        exc, (TimeoutError, ConnectionError, OSError)
+    ):
+        return "unknown"
+    msg = str(exc).lower()
+    for needle in (
+        "insufficient",
+        "notional",
+        "min notional",
+        "lot size",
+        "filter failure",
+        "account has insufficient",
+        "balance",
+        "permission",
+        "symbol",
+        "-2010",
+        "-1013",
+        "-1121",
+    ):
+        if needle in msg:
+            return "rejected"
+    return "unknown"
+
+
+def order_to_result(order: dict, *, client_order_id: str) -> OrderResult:
+    status_raw = str(order.get("status") or "").lower()
+    filled_amt = float(order.get("filled") or 0.0)
+    avg = order.get("average") or order.get("price")
+    oid = order.get("id")
+    coid = str(order.get("clientOrderId") or client_order_id)
+    if status_raw in ("closed", "filled") or filled_amt > 0:
+        return OrderResult(
+            ok=True,
+            order_id=str(oid) if oid is not None else None,
+            filled_price=float(avg) if avg else None,
+            raw=order,
+            client_order_id=coid,
+            status="filled",
+        )
+    if status_raw in ("canceled", "cancelled", "rejected", "expired"):
+        return OrderResult(
+            ok=False,
+            order_id=str(oid) if oid is not None else None,
+            filled_price=None,
+            raw=order,
+            error=f"order_{status_raw}",
+            client_order_id=coid,
+            status="rejected",
+        )
+    return OrderResult(
+        ok=False,
+        order_id=str(oid) if oid is not None else None,
+        filled_price=float(avg) if avg else None,
+        raw=order,
+        error="order_pending",
+        client_order_id=coid,
+        status="unknown",
+    )
+
+
+def rejected(
+    error: str,
+    *,
+    client_order_id: str | None = None,
+    order_id: str | None = None,
+    raw: dict | None = None,
+) -> OrderResult:
+    return OrderResult(
+        ok=False,
+        order_id=order_id,
+        filled_price=None,
+        raw=raw,
+        error=error,
+        client_order_id=client_order_id,
+        status="rejected",
+    )
+
+
+def unknown(
+    error: str,
+    *,
+    client_order_id: str | None = None,
+    order_id: str | None = None,
+    raw: dict | None = None,
+) -> OrderResult:
+    return OrderResult(
+        ok=False,
+        order_id=order_id,
+        filled_price=None,
+        raw=raw,
+        error=error,
+        client_order_id=client_order_id,
+        status="unknown",
+    )
+
+
+class MarketOrderClient:
+    """Envia market order e, se o resultado for ambíguo, consulta pelo client ID.
+
+    `venue` precisa de `create_order` (CCXT-like) e `fetch_order`.
+    Nunca reenvia a mesma ordem.
+    """
+
+    def __init__(self, venue: Any, *, dry_run: bool = False) -> None:
+        self._venue = venue
+        self.dry_run = bool(dry_run)
+
+    def create_market_order(
+        self,
+        symbol: str,
+        side: Side,
+        amount: float,
+        *,
+        client_order_id: str | None = None,
+        last_price: float | None = None,
+        _sleep: Callable[[float], None] | None = None,
+    ) -> OrderResult:
+        coid = (client_order_id or "").strip() or new_client_order_id()
+        if amount <= 0:
+            return rejected("amount<=0", client_order_id=coid)
+
+        params: dict[str, Any] = {"clientOrderId": coid}
+
+        if self.dry_run:
+            px = float(last_price or 0.0)
+            return OrderResult(
+                ok=True,
+                order_id="dry-run",
+                filled_price=px or None,
+                raw={"dry": True, "params": params},
+                client_order_id=coid,
+                status="filled",
+            )
+
+        try:
+            order = self._venue.create_order(
+                symbol, "market", side, amount, params=params
+            )
+            if not isinstance(order, dict) or not order.get("id"):
+                return self.resolve_ambiguous(
+                    symbol, coid, error="empty_create_response", _sleep=_sleep
+                )
+            result = order_to_result(order, client_order_id=coid)
+            if result.status == "unknown":
+                return self.resolve_ambiguous(
+                    symbol, coid, error=result.error or "order_pending", _sleep=_sleep
+                )
+            return result
+        except Exception as exc:  # noqa: BLE001
+            kind = classify_create_exception(exc)
+            if kind == "rejected":
+                log.warning("create_order rejected (%s %s): %s", side, symbol, exc)
+                return rejected(str(exc), client_order_id=coid)
+            log.warning(
+                "create_order ambiguous (%s %s coid=%s): %s — consultando exchange",
+                side,
+                symbol,
+                coid,
+                exc,
+            )
+            return self.resolve_ambiguous(symbol, coid, error=str(exc), _sleep=_sleep)
+
+    def fetch_order_by_client_id(
+        self, symbol: str, client_order_id: str
+    ) -> OrderResult:
+        """Consulta uma ordem pelo clientOrderId (sem reenviar)."""
+        coid = (client_order_id or "").strip()
+        if not coid:
+            return rejected("missing_client_order_id")
+        if self.dry_run:
+            return rejected("dry_run_no_order", client_order_id=coid)
+        try:
+            order = self._venue.fetch_order(
+                None, symbol, params={"clientOrderId": coid}
+            )
+            if not isinstance(order, dict):
+                return unknown("empty_fetch_response", client_order_id=coid)
+            return order_to_result(order, client_order_id=coid)
+        except Exception as exc:  # noqa: BLE001
+            name = type(exc).__name__
+            msg = str(exc).lower()
+            if name == "OrderNotFound" or "order does not exist" in msg:
+                return rejected("order_not_found", client_order_id=coid)
+            if classify_create_exception(exc) == "rejected":
+                if "not found" in msg or "does not exist" in msg:
+                    return rejected("order_not_found", client_order_id=coid)
+                return rejected(str(exc), client_order_id=coid)
+            return unknown(str(exc), client_order_id=coid)
+
+    def resolve_ambiguous(
+        self,
+        symbol: str,
+        client_order_id: str,
+        *,
+        error: str,
+        _sleep: Callable[[float], None] | None = None,
+    ) -> OrderResult:
+        """Até 3 consultas com espera crescente; NÃO reenvia a ordem."""
+        sleep_fn = _sleep or time.sleep
+        last: OrderResult = unknown(error, client_order_id=client_order_id)
+        for i, wait in enumerate(_RESOLVE_WAITS):
+            if i > 0 or wait > 0:
+                sleep_fn(wait)
+            last = self.fetch_order_by_client_id(symbol, client_order_id)
+            if last.status in ("filled", "rejected"):
+                return last
+        return (
+            last
+            if last.status == "unknown"
+            else unknown(error, client_order_id=client_order_id, raw=last.raw)
+        )
+
+
+def result_status(result: OrderResult) -> OrderStatus:
+    return result.status if result.status in ("filled", "rejected", "unknown") else (
+        "filled" if result.ok else "rejected"
+    )
