@@ -1,5 +1,7 @@
 # ledger-kit
 
+[![tests](https://github.com/ciumauri/ledger-kit/actions/workflows/pytest.yml/badge.svg)](https://github.com/ciumauri/ledger-kit/actions/workflows/pytest.yml)
+
 Extrato público da engenharia de **execução e conciliação**. Sem estratégia, sem dados de conta e sem segredos.
 
 Public extract of **execution and reconciliation** engineering. No strategy, no account data, no secrets.
