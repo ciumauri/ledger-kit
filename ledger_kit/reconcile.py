@@ -69,16 +69,44 @@ def journal_net_by_symbol(journal: Iterable[Mapping[str, Any]]) -> dict[str, dic
     return cleaned
 
 
+def _step_for(symbol: str, step_size: Mapping[str, float] | None) -> float:
+    if not step_size:
+        return 0.0
+    if symbol in step_size:
+        return max(0.0, float(step_size[symbol]))
+    base = _base(symbol)
+    if base in step_size:
+        return max(0.0, float(step_size[base]))
+    pair = f"{base}/USDT"
+    if pair in step_size:
+        return max(0.0, float(step_size[pair]))
+    return 0.0
+
+
+def _tol(
+    *,
+    qty_a: float,
+    qty_b: float,
+    rel_tol: float,
+    abs_tol: float,
+    step: float,
+) -> float:
+    return max(float(abs_tol), float(step), max(abs(qty_a), abs(qty_b)) * float(rel_tol))
+
+
 def reconcile_books(
     *,
     journal: Iterable[Mapping[str, Any]],
     opens: Mapping[str, Any] | Iterable[Mapping[str, Any]],
-    rel_tol: float = 0.02,
-    abs_tol: float = 1e-8,
+    rel_tol: float = 0.0,
+    abs_tol: float = 0.0,
+    step_size: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Compara o livro aberto com o que o journal de fills implica.
 
-    `intent` e `order_unknown` não entram no líquido.
+    Padrão estrito (`rel_tol=0`). Folga só com `step_size` por símbolo ou
+    `abs_tol` / `rel_tol` declarados. `intent` e `order_unknown` não entram
+    no líquido.
     """
     implied = journal_net_by_symbol(journal)
     booked: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
@@ -99,7 +127,13 @@ def reconcile_books(
             j_qty = float((implied.get(sid) or {}).get(symbol) or 0.0)
             o_qty = float((booked.get(sid) or {}).get(symbol) or 0.0)
             delta = o_qty - j_qty
-            tol = max(abs_tol, abs(j_qty) * rel_tol, abs(o_qty) * rel_tol)
+            tol = _tol(
+                qty_a=j_qty,
+                qty_b=o_qty,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+                step=_step_for(symbol, step_size),
+            )
             if abs(delta) > tol:
                 diffs.append(
                     {
@@ -116,13 +150,17 @@ def reconcile_books(
     opens_only = []
     for sid, by_sym in implied.items():
         for symbol, qty in by_sym.items():
-            if abs(float((booked.get(sid) or {}).get(symbol) or 0.0)) <= abs_tol:
+            if abs(float((booked.get(sid) or {}).get(symbol) or 0.0)) <= max(
+                abs_tol, _step_for(symbol, step_size)
+            ):
                 journal_only.append(
                     {"strategy_id": sid, "symbol": symbol, "journal_net": round(qty, 8)}
                 )
     for sid, by_sym in booked.items():
         for symbol, qty in by_sym.items():
-            if abs(float((implied.get(sid) or {}).get(symbol) or 0.0)) <= abs_tol:
+            if abs(float((implied.get(sid) or {}).get(symbol) or 0.0)) <= max(
+                abs_tol, _step_for(symbol, step_size)
+            ):
                 opens_only.append(
                     {"strategy_id": sid, "symbol": symbol, "opens_qty": round(qty, 8)}
                 )
@@ -150,9 +188,15 @@ def reconcile_account(
     assets: Iterable[Mapping[str, Any]],
     prices: Mapping[str, float] | None = None,
     dust_usdt: float = 5.0,
-    rel_tol: float = 0.02,
+    rel_tol: float = 0.0,
+    abs_tol: float = 0.0,
+    step_size: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Compara quantidades bookadas com saldo livre da conta, por ativo base."""
+    """Compara quantidades bookadas com saldo da conta (free + locked).
+
+    Padrão estrito (`rel_tol=0`). Folga só com `step_size` por símbolo/ativo
+    ou `abs_tol` / `rel_tol` declarados. `dust_usdt` só filtra órfãos irrelevantes.
+    """
     by_asset: dict[str, float] = defaultdict(float)
     legs_detail: list[dict[str, Any]] = []
     for leg in _iter_legs(opens):
@@ -183,19 +227,27 @@ def reconcile_account(
     for asset, booked in sorted(by_asset.items()):
         row = asset_rows.get(asset) or {}
         free = _as_float(row.get("free"), _as_float(row.get("amount")))
+        locked = _as_float(row.get("locked")) if "locked" in row else 0.0
+        held = free + locked
         price = _as_float(row.get("price"))
         if price <= 0:
             price = _as_float(px.get(asset) or px.get(f"{asset}/USDT"))
-        delta = free - booked
-        tol = max(1e-6, abs(booked) * rel_tol)
-        if price > 0:
-            tol = max(tol, dust_usdt / price)
+        delta = held - booked
+        tol = _tol(
+            qty_a=booked,
+            qty_b=held,
+            rel_tol=rel_tol,
+            abs_tol=abs_tol,
+            step=_step_for(asset, step_size),
+        )
         if abs(delta) > tol:
             diffs.append(
                 {
                     "asset": asset,
                     "booked": round(booked, 8),
                     "exchange_free": round(free, 8),
+                    "exchange_locked": round(locked, 8),
+                    "exchange_held": round(held, 8),
                     "delta": round(delta, 8),
                     "tol": round(tol, 8),
                 }
@@ -205,16 +257,19 @@ def reconcile_account(
         if asset in covered or asset in STABLES:
             continue
         free = _as_float(row.get("free"), _as_float(row.get("amount")))
+        locked = _as_float(row.get("locked")) if "locked" in row else 0.0
+        held = free + locked
         val = _as_float(row.get("value_usdt"))
         if val <= 0:
             price = _as_float(row.get("price")) or _as_float(px.get(asset))
-            val = free * price
-        if val < dust_usdt or free <= 0:
+            val = held * price
+        if val < dust_usdt or held <= 0:
             continue
         missing_legs.append(
             {
                 "asset": asset,
                 "exchange_free": round(free, 8),
+                "exchange_locked": round(locked, 8),
                 "value_usdt": round(val, 4),
             }
         )
