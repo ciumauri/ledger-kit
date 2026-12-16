@@ -35,7 +35,8 @@ class FakeVenue:
     tickers: dict[str, float] = field(default_factory=dict)
     balances: dict[str, float] = field(default_factory=lambda: {"USDT": 10_000.0})
     fills: list[Fill] = field(default_factory=list)
-    timeout_mode: str | None = None  # accepted | missing | persist
+    timeout_mode: str | None = None  # accepted | missing | persist | late_found
+    late_found_after: int = 2  # consultas "não existe" antes do fill
     fail_next_order: bool = False
     create_calls: int = 0
     fetch_calls: list[str] = field(default_factory=list)
@@ -56,6 +57,15 @@ class FakeVenue:
             filled = self._apply_fill(symbol, side, amount, px, coid)
             raise RequestTimeout("simulated_timeout")
         if mode == "missing":
+            raise RequestTimeout("simulated_timeout")
+        if mode == "late_found":
+            self._pending_late = {
+                "symbol": symbol,
+                "side": side,
+                "amount": amount,
+                "px": px,
+                "coid": coid,
+            }
             raise RequestTimeout("simulated_timeout")
         if mode == "persist":
             self._by_client[coid] = {
@@ -79,6 +89,21 @@ class FakeVenue:
         self.fetch_calls.append(coid)
         if self.timeout_mode == "missing":
             raise OrderNotFound("order does not exist")
+        if self.timeout_mode == "late_found":
+            stored = self._by_client.get(coid)
+            if stored:
+                return stored
+            if len(self.fetch_calls) <= self.late_found_after:
+                raise OrderNotFound("order does not exist")
+            pending = getattr(self, "_pending_late", None) or {}
+            filled = self._apply_fill(
+                pending.get("symbol") or symbol,
+                pending.get("side") or "buy",
+                float(pending.get("amount") or 0.0),
+                float(pending.get("px") or self.tickers.get(symbol) or 0.0),
+                coid,
+            )
+            return self._by_client[filled.client_order_id]
         if self.timeout_mode == "persist":
             stored = self._by_client.get(coid)
             if not stored:

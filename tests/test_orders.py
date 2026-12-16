@@ -66,17 +66,44 @@ def test_timeout_accepted_lookup_no_duplicate_fill():
     assert venue.create_calls == 1
 
 
-def test_timeout_missing_is_rejected_on_fetch():
+def test_timeout_missing_stays_unknown_after_lookups():
     venue = FakeVenue(tickers={"BBB/USDT": 50.0})
     venue.timeout_mode = "missing"
     client = MarketOrderClient(venue)
     r1 = client.create_market_order(
         "BBB/USDT", "buy", 1.0, client_order_id="lk-miss", _sleep=lambda _s: None
     )
-    assert r1.status == "rejected"
-    assert r1.error == "order_not_found"
+    assert r1.status == "unknown"
+    assert r1.error == "not_found_after_lookups"
+    assert r1.not_found is True
     assert venue.fills == []
     assert venue.create_calls == 1
+    assert len(venue.fetch_calls) == 3
+
+
+def test_direct_fetch_not_found_is_unknown():
+    venue = FakeVenue(tickers={"BBB/USDT": 50.0})
+    venue.timeout_mode = "missing"
+    client = MarketOrderClient(venue)
+    r = client.fetch_order_by_client_id("BBB/USDT", "lk-miss")
+    assert r.status == "unknown"
+    assert r.not_found is True
+    assert r.error == "order_not_found"
+    assert venue.create_calls == 0
+
+
+def test_late_found_on_third_lookup_is_filled():
+    venue = FakeVenue(tickers={"BBB/USDT": 50.0})
+    venue.timeout_mode = "late_found"
+    venue.late_found_after = 2
+    client = MarketOrderClient(venue)
+    r1 = client.create_market_order(
+        "BBB/USDT", "buy", 1.0, client_order_id="lk-late", _sleep=lambda _s: None
+    )
+    assert r1.status == "filled"
+    assert venue.create_calls == 1
+    assert len(venue.fetch_calls) == 3
+    assert len(venue.fills) == 1
 
 
 def test_persist_stays_unknown_without_resend():

@@ -18,6 +18,7 @@ class OrderResult:
     error: str | None = None
     client_order_id: str | None = None
     status: OrderStatus = "rejected"
+    not_found: bool = False
 
 
 @runtime_checkable

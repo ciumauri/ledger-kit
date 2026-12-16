@@ -140,6 +140,7 @@ def unknown(
     client_order_id: str | None = None,
     order_id: str | None = None,
     raw: dict | None = None,
+    not_found: bool = False,
 ) -> OrderResult:
     return OrderResult(
         ok=False,
@@ -149,7 +150,15 @@ def unknown(
         error=error,
         client_order_id=client_order_id,
         status="unknown",
+        not_found=not_found,
     )
+
+
+def _is_not_found(result: OrderResult) -> bool:
+    if result.not_found:
+        return True
+    err = (result.error or "").lower()
+    return err in {"order_not_found", "not_found", "not_found_after_lookups"}
 
 
 class MarketOrderClient:
@@ -237,11 +246,19 @@ class MarketOrderClient:
         except Exception as exc:  # noqa: BLE001
             name = type(exc).__name__
             msg = str(exc).lower()
-            if name == "OrderNotFound" or "order does not exist" in msg:
-                return rejected("order_not_found", client_order_id=coid)
+            # Ausência na consulta NÃO é rejeição: a ordem ainda pode aparecer.
+            if (
+                name == "OrderNotFound"
+                or "order does not exist" in msg
+                or "not found" in msg
+                or "does not exist" in msg
+            ):
+                return unknown(
+                    "order_not_found",
+                    client_order_id=coid,
+                    not_found=True,
+                )
             if classify_create_exception(exc) == "rejected":
-                if "not found" in msg or "does not exist" in msg:
-                    return rejected("order_not_found", client_order_id=coid)
                 return rejected(str(exc), client_order_id=coid)
             return unknown(str(exc), client_order_id=coid)
 
@@ -253,15 +270,31 @@ class MarketOrderClient:
         error: str,
         _sleep: Callable[[float], None] | None = None,
     ) -> OrderResult:
-        """Até 3 consultas com espera crescente; NÃO reenvia a ordem."""
+        """Até 3 consultas com espera crescente; NÃO reenvia a ordem.
+
+        `order_not_found` logo após timeout não é rejeição: permanece unknown
+        até esgotar as consultas. Rejeição só com resposta explícita da venue
+        (canceled / rejected / expired).
+        """
         sleep_fn = _sleep or time.sleep
         last: OrderResult = unknown(error, client_order_id=client_order_id)
+        saw_not_found = False
         for i, wait in enumerate(_RESOLVE_WAITS):
             if i > 0 or wait > 0:
                 sleep_fn(wait)
             last = self.fetch_order_by_client_id(symbol, client_order_id)
             if last.status in ("filled", "rejected"):
                 return last
+            if _is_not_found(last):
+                saw_not_found = True
+                continue
+        if saw_not_found and _is_not_found(last):
+            return unknown(
+                "not_found_after_lookups",
+                client_order_id=client_order_id,
+                raw=last.raw,
+                not_found=True,
+            )
         return (
             last
             if last.status == "unknown"
